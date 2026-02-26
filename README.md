@@ -78,6 +78,7 @@ FRIDA_VERSION=17.7.2 CUSTOM_NAME=myserver CUSTOM_PORT=27142 EXTENDED=1 \
 --arch, -a       Target arch (default: android-arm64)
 --port, -p       Custom listening port (default: 27042)
 --extended, -e   Enable extended anti-detection (vectors 9-16)
+--aggressive     High-risk mode: obfuscate `frida:rpc` + `gum_` C-strings (requires patched client)
 --temp-fixes     Stability fixes (perfetto skip, cloak detach)
 --verify         Scan output for residual 'frida' strings
 --skip-build     Apply patches only, don't compile
@@ -157,6 +158,7 @@ Verified on arm64 Android 14 device with `--extended`:
 
 - **arm32 apps** (Chrome): Frida upstream bug [#2878](https://github.com/frida/frida/issues/2878) — `invalid instruction` in `_patchCode`. Not a phantom-frida issue.
 - **D-Bus interface names** (`re.frida.HostSession17` etc.): Intentionally NOT renamed in base mode. These are the client-server protocol — renaming server-side would break standard `frida` client. Not a detection vector (only visible over USB/TCP channel).
+- **Aggressive mode compatibility**: `--aggressive` changes protocol/internal C-strings (including `frida:rpc` and `gum_` prefixes). This can break stock `frida-tools`; use only with a patched client.
 
 ## Credits
 

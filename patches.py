@@ -336,6 +336,43 @@ def get_binary_string_patches(name: str) -> list[tuple[str, str, str]]:
     ]
 
 
+def get_aggressive_source_patches(name: str) -> list[tuple[str, str]]:
+    """
+    High-risk source-level replacements.
+
+    WARNING:
+    These patches break compatibility with stock frida-tools unless the client
+    side is patched with the same protocol token changes.
+    """
+    return [
+        ("frida:rpc", f"{name}:rpc"),
+        ("re.frida.rpc", f"re.{name}.rpc"),
+    ]
+
+
+def get_aggressive_binary_string_patches(name: str) -> list[tuple[str, str, str]]:
+    """
+    High-risk binary C-string rewrites.
+
+    Notes:
+      - Replacements are same-length.
+      - Intended for printable null-terminated C strings only.
+      - Breakage is possible; use only in aggressive mode.
+    """
+    safe = "".join(ch for ch in name.lower() if ("a" <= ch <= "z") or ("0" <= ch <= "9"))
+    if not safe:
+        safe = "proxy"
+    proto_tag = (safe[:5]).ljust(5, "x")
+    proto = f"{proto_tag}:rpc"  # 9 bytes, same as "frida:rpc"
+
+    return [
+        ("66726964613a727063", proto.encode("ascii").hex(),
+         f'protocol "frida:rpc" -> "{proto}" (requires patched client)'),
+        ("67756d5f", "67786d5f",
+         'cstring prefix "gum_" -> "gxm_" (high risk)'),
+    ]
+
+
 # ============================================================================
 # [E] EXTENDED: TEMP FILE PATH PATCHES 鈥?runtime file paths
 # ============================================================================

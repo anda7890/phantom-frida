@@ -30,6 +30,11 @@ on:
         required: false
         type: boolean
         default: true
+      aggressive:
+        description: 'High-risk obfuscation (frida:rpc + gum_ C-strings; requires patched client)'
+        required: false
+        type: boolean
+        default: false
       temp_fixes:
         description: 'Stability fixes (perfetto skip, cloak detach)'
         required: false
@@ -114,6 +119,10 @@ jobs:
 
           if [ "${{ inputs.extended }}" = "true" ]; then
             CMD="$CMD --extended"
+          fi
+
+          if [ "${{ inputs.aggressive }}" = "true" ]; then
+            CMD="$CMD --aggressive"
           fi
 
           if [ "${{ inputs.temp_fixes }}" = "true" ]; then

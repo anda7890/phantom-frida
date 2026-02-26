@@ -1,6 +1,6 @@
 #!/usr/bin/env python3
 """
-Custom Frida Builder — build anti-detection Frida server from source.
+Custom Frida Builder - build anti-detection Frida server from source.
 
 Extended beyond ajeossida with additional stealth techniques.
 Verified against Frida 17.7.2 source code.
@@ -33,6 +33,8 @@ from patches import (
     get_targeted_patches,
     get_binary_patches,
     get_binary_string_patches,
+    get_aggressive_source_patches,
+    get_aggressive_binary_string_patches,
     get_rollback_patches,
     get_port_patches,
     get_transport_patches,
@@ -522,7 +524,7 @@ def apply_extended_patches(frida_dir: Path, custom_name: str, port: int | None):
     # These interface names are part of the Frida client-server protocol.
     # Renaming them on the server breaks communication with the standard frida client.
     # They are NOT visible to other apps (only over USB/TCP channel), so not a detection vector.
-    # The D-Bus service name (re.frida.server) IS renamed by global source patches — that's safe.
+    # The D-Bus service name (re.frida.server) IS renamed by global source patches - that's safe.
 
     # --- Internal identifiers (C symbols, GType names) ---
     internal_patches = get_internal_patches(custom_name, cap_name)
@@ -539,6 +541,24 @@ def apply_extended_patches(frida_dir: Path, custom_name: str, port: int | None):
             log(f"  Temp paths: {old} -> {new} ({count})", "OK")
 
     log("Extended patches complete", "OK")
+
+
+def apply_aggressive_patches(frida_dir: Path, custom_name: str):
+    """Apply high-risk patches for deeper memory-string obfuscation."""
+    log("=" * 60, "HEADER")
+    log("PHASE 2.6: Aggressive patches (high risk)", "STEP")
+    log("=" * 60, "HEADER")
+    log("  WARNING: aggressive mode breaks stock frida client compatibility", "WARN")
+
+    aggressive_patches = get_aggressive_source_patches(custom_name)
+    for old, new in aggressive_patches:
+        count = replace_in_tree(frida_dir, old, new)
+        if count:
+            log(f"  Aggressive: {old} -> {new} ({count})", "OK")
+        else:
+            log(f"  Aggressive: {old} -> (not found)", "WARN")
+
+    log("Aggressive patches complete", "WARN")
 
 
 def apply_stability_fixes(frida_dir: Path, frida_major: int):
@@ -558,7 +578,7 @@ def apply_stability_fixes(frida_dir: Path, frida_major: int):
                 else:
                     log(f"  Pattern not found: {patch['description']}", "WARN")
 
-    # DirListCloaker interceptor detach — safe to disable to prevent crash
+    # DirListCloaker interceptor detach - safe to disable to prevent crash
     cloak = core_dir / "lib" / "payload" / "cloak.vala"
     if cloak.exists():
         # 17.x: DirListCloaker uses Gum.Interceptor.detach in destructor
@@ -637,7 +657,49 @@ def replace_bytes_outside_regions(data: bytes, old: bytes, new: bytes,
     return bytes(result), count
 
 
-def apply_binary_patches(binary_path: Path, custom_name: str, extended: bool = False):
+def ranges_overlap(start: int, end: int, regions: list[tuple[int, int]]) -> bool:
+    """Check whether [start, end) overlaps any protected region."""
+    return any(start < r_end and end > r_start for r_start, r_end in regions)
+
+
+def replace_in_cstrings(data: bytes, old: bytes, new: bytes,
+                        skip_regions: list[tuple[int, int]]) -> tuple[bytes, int]:
+    """Replace bytes only inside printable null-terminated C strings."""
+    assert len(old) == len(new), "Replacement must be same length"
+    result = bytearray(data)
+    count = 0
+    n = len(data)
+    i = 0
+
+    while i < n:
+        b = data[i]
+        if b < 0x20 or b > 0x7E:
+            i += 1
+            continue
+
+        start = i
+        while i < n and 0x20 <= data[i] <= 0x7E:
+            i += 1
+
+        if i < n and data[i] == 0 and (i - start) >= len(old):
+            end = i + 1
+            if not ranges_overlap(start, end, skip_regions):
+                chunk = bytes(result[start:i])
+                pos = 0
+                while True:
+                    off = chunk.find(old, pos)
+                    if off == -1:
+                        break
+                    result[start + off:start + off + len(new)] = new
+                    count += 1
+                    pos = off + len(old)
+            i += 1
+
+    return bytes(result), count
+
+
+def apply_binary_patches(binary_path: Path, custom_name: str,
+                         extended: bool = False, aggressive: bool = False):
     """Apply hex-level patches to compiled binaries.
     DEX-aware: protects embedded DEX sections from string sweep corruption."""
     data = binary_path.read_bytes()
@@ -645,9 +707,9 @@ def apply_binary_patches(binary_path: Path, custom_name: str, extended: bool = F
     patched = False
 
     # Find embedded DEX regions to protect
-    dex_regions = find_dex_regions(data) if extended else []
+    dex_regions = find_dex_regions(data) if (extended or aggressive) else []
 
-    # Standard thread name patches (safe — these patterns don't appear in DEX)
+    # Standard thread name patches (safe - these patterns don't appear in DEX)
     for old_hex, new_hex, description in get_binary_patches():
         old_bytes = bytes.fromhex(old_hex)
         new_bytes = bytes.fromhex(new_hex)
@@ -672,8 +734,18 @@ def apply_binary_patches(binary_path: Path, custom_name: str, extended: bool = F
                     log(f"    [ext] {description} ({count}x, skipped DEX regions)", "OK")
                     patched = True
 
+    # Aggressive: protocol token / gum prefix obfuscation in C strings
+    if aggressive:
+        for old_hex, new_hex, description in get_aggressive_binary_string_patches(custom_name):
+            old_bytes = bytes.fromhex(old_hex)
+            new_bytes = bytes.fromhex(new_hex)
+            data, count = replace_in_cstrings(data, old_bytes, new_bytes, dex_regions)
+            if count:
+                log(f"    [aggr] {description} ({count}x, C strings only)", "WARN")
+                patched = True
+
     if patched:
-        assert len(data) == original_size, "Binary size changed — patches are not same-length!"
+        assert len(data) == original_size, "Binary size changed - patches are not same-length!"
         binary_path.write_bytes(data)
 
 
@@ -705,7 +777,7 @@ def build_frida(frida_dir: Path, ndk_path: Path):
 # ============================================================================
 
 def collect_artifacts(frida_dir: Path, arch: str, custom_name: str,
-                      version: str, output_dir: Path, extended: bool):
+                      version: str, output_dir: Path, extended: bool, aggressive: bool):
     """Find, binary-patch, and package build artifacts."""
     log(f"Collecting artifacts for {arch}...", "STEP")
 
@@ -747,7 +819,7 @@ def collect_artifacts(frida_dir: Path, arch: str, custom_name: str,
     ])
     if server:
         log(f"  Server: {server.name}", "OK")
-        apply_binary_patches(server, custom_name, extended)
+        apply_binary_patches(server, custom_name, extended, aggressive)
         save_artifact(server, f"{custom_name}-server-{version}-android-{arch_short}")
     else:
         log("  Server: NOT FOUND", "ERROR")
@@ -762,7 +834,7 @@ def collect_artifacts(frida_dir: Path, arch: str, custom_name: str,
     ])
     if agent:
         log(f"  Agent: {agent.name}", "OK")
-        apply_binary_patches(agent, custom_name, extended)
+        apply_binary_patches(agent, custom_name, extended, aggressive)
 
     # --- Gadget .so ---
     gadget = find_artifact("lib/gadget", [
@@ -773,7 +845,7 @@ def collect_artifacts(frida_dir: Path, arch: str, custom_name: str,
     ])
     if gadget:
         log(f"  Gadget: {gadget.name}", "OK")
-        apply_binary_patches(gadget, custom_name, extended)
+        apply_binary_patches(gadget, custom_name, extended, aggressive)
         save_artifact(gadget, f"{custom_name}-gadget-{version}-android-{arch_short}.so")
 
 
@@ -826,6 +898,7 @@ Examples:
   python3 build.py --version 17.7.2
   python3 build.py --version 17.7.2 --name stealth --port 27142
   python3 build.py --version 17.7.2 --arch android-arm64,android-arm --extended
+  python3 build.py --version 17.7.2 --extended --aggressive  # high-risk mode
   python3 build.py --version 17.7.2 --skip-build  # patch only, no compilation
   python3 build.py --version 17.7.2 --temp-fixes   # add stability patches
 
@@ -843,6 +916,8 @@ Detection vectors covered:
                         help="Custom listening port (default: 27042 unchanged)")
     parser.add_argument("--extended", "-e", action="store_true",
                         help="Apply extended anti-detection (D-Bus interfaces, symbols, paths, binary sweep)")
+    parser.add_argument("--aggressive", action="store_true",
+                        help="High-risk mode: protocol + gum string obfuscation (requires patched client)")
     parser.add_argument("--temp-fixes", action="store_true",
                         help="Apply stability fixes (perfetto skip, cloak detach)")
     parser.add_argument("--work-dir", "-w", default=None,
@@ -891,6 +966,7 @@ Detection vectors covered:
     log(f"  Archs:    {', '.join(archs)}", "INFO")
     log(f"  Port:     {args.port or '27042 (default)'}", "INFO")
     log(f"  Extended: {args.extended}", "INFO")
+    log(f"  Aggressive: {args.aggressive}", "INFO")
     log(f"  Work dir: {work_dir}", "INFO")
     log(f"  Output:   {output_dir}", "INFO")
 
@@ -928,6 +1004,10 @@ Detection vectors covered:
         # Apply port patch even without --extended
         apply_extended_patches(frida_dir, custom_name, args.port)
 
+    # Step 3.6: Aggressive (high-risk) patches
+    if args.aggressive:
+        apply_aggressive_patches(frida_dir, custom_name)
+
     # Step 4: Stability fixes
     if args.temp_fixes:
         apply_stability_fixes(frida_dir, frida_major)
@@ -958,12 +1038,13 @@ Detection vectors covered:
         # Post-build patches (frida_agent_main appears only after first build)
         apply_post_build_patches(frida_dir, custom_name)
 
-        # Second build (incremental — only recompiles files with patched symbol)
+        # Second build (incremental - only recompiles files with patched symbol)
         log("Second build (incremental)...", "STEP")
         build_frida(frida_dir, ndk_path)
 
         # Collect and binary-patch artifacts
-        collect_artifacts(frida_dir, arch, custom_name, version, output_dir, args.extended)
+        collect_artifacts(frida_dir, arch, custom_name, version, output_dir,
+                          args.extended, args.aggressive)
 
     # Step 6: Verification
     if args.verify:
